@@ -261,18 +261,3 @@ window.DPRO_CONFIG = Object.freeze({
   icon.setAttribute("data-dpro-sales-favicon", "green-s");
   document.head.appendChild(icon);
 })();
-
-/* DPRO SALESNAVI Tutorial R3 loader: staff only. No product action is triggered. */
-(function(){
-  "use strict";
-  if (typeof document === "undefined" || !document.head) return;
-  var path = String(location.pathname || "").toLowerCase();
-  var isStaff = path.endsWith("/staff.html") || path.endsWith("staff.html");
-  if (!isStaff) return;
-  if (document.querySelector('script[data-dpro-salesnavi-tutorial]')) return;
-  var s = document.createElement("script");
-  s.src = "./tutorial.js?v=salesnavi-r3-20260830-v1";
-  s.async = false;
-  s.dataset.dproSalesnaviTutorial = "1";
-  document.head.appendChild(s);
-})();
