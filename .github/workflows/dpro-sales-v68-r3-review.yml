@@ -1,0 +1,280 @@
+name: "DPRO SALES V68 R3 - Activity Map Review"
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - ".github/workflows/dpro-sales-v68-r3-review.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sales68-r3-activity-map-review
+  cancel-in-progress: false
+
+jobs:
+  prepare-review:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: main
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Verify exact audited files and branch availability
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git hash-object staff.html)" = 'a4d5517435a842cfeb50afd42e9184a56c6becfb'
+          test "$(git hash-object sales68-quick-visit.js)" = 'e9463c7357731cb2fd2edd296f170ec02f4f5e78'
+          test ! -e sales68-activity-map.js
+          test ! -e sales68-test.cjs
+          test ! -e sales68-map-test.cjs
+          if git ls-remote --exit-code --heads origin refs/heads/sales68-r3-activity-map-review >/dev/null; then
+            echo 'Review branch already exists; refusing overwrite'; exit 32
+          else
+            code=$?; test "$code" -eq 2 || exit "$code"
+          fi
+      - name: Install read-only activity map and retain R2 integration
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > sales68-quick-visit.js <<'DPRO_QUICK'
+          /* DPRO SALES V68 R3: owner-only quick visit; existing authenticated APIs. */
+          (function(root){
+          'use strict';
+          const norm=v=>String(v??'').normalize('NFKC').toLowerCase().replace(/\s+/g,'').trim();
+          const num=v=>v!==null&&v!==undefined&&v!==''&&Number.isFinite(Number(v));
+          const validPoint=p=>p&&num(p.lat)&&num(p.lng)&&Math.abs(Number(p.lat))<=90&&Math.abs(Number(p.lng))<=180;
+          function distance(a,b){if(!validPoint(a)||!validPoint(b))return Infinity;const r=Math.PI/180,dlat=(b.lat-a.lat)*r,dlng=(b.lng-a.lng)*r;const h=Math.sin(dlat/2)**2+Math.cos(a.lat*r)*Math.cos(b.lat*r)*Math.sin(dlng/2)**2;return 12742000*Math.asin(Math.min(1,Math.sqrt(h)))}
+          function mapLink(name,placeId,point){const q=validPoint(point)?`${point.lat},${point.lng}`:String(name||'').trim();if(!q)return '';return 'https://www.google.com/maps/search/?api=1&query='+encodeURIComponent(q)+(placeId&&!validPoint(point)?'&query_place_id='+encodeURIComponent(placeId):'')}
+          function parseMaps(raw){if(!String(raw||'').trim())return {url:'',placeId:''};try{const u=new URL(String(raw).trim());if(u.protocol!=='https:'||u.username||u.password||!((['www.google.com','google.com','maps.google.com','www.google.co.jp','google.co.jp'].includes(u.hostname)&&(u.pathname.startsWith('/maps')||u.hostname==='maps.google.com'))||(u.hostname==='maps.app.goo.gl'||(u.hostname==='goo.gl'&&u.pathname.startsWith('/maps/')))))throw Error();return {url:u.href,placeId:u.searchParams.get('query_place_id')||u.searchParams.get('place_id')||''}}catch{throw Error('Googleマップの共有URLを入力してください。')}}
+          function exactMatches(rows,d){return rows.filter(p=>(d.placeId&&p.place_id===d.placeId)||(p.source_key&&p.source_key===d.sourceKey)||(d.mapsUrl&&p.google_maps_url===d.mapsUrl&&norm(p.business_name)===norm(d.name))||(norm(p.business_name)===norm(d.name)&&((d.address&&norm(p.address)===norm(d.address))||(validPoint(d.point)&&distance(d.point,{lat:p.latitude,lng:p.longitude})<=80))))}
+          function resultCode(d){return d.conversation==='owner'?'owner_contacted':d.conversation==='staff'?'staff_only':d.conversation==='absent'?'owner_absent':d.flyer?'material_delivered':'other_follow_up'}
+          function payload(d){const conversation={owner:'オーナーと会話',staff:'スタッフと会話',absent:'不在',none:'会話なし'}[d.conversation];const summary=[d.flyer?'共通チラシ配布':'チラシ配布なし',conversation,d.memo].filter(Boolean).join('／');const metadata={quick_visit:true,visit_id:d.id,flyer_delivered:d.flyer,conversation:d.conversation,visit_position:validPoint(d.point)?{lat:Number(d.point.lat),lng:Number(d.point.lng),accuracy:Number(d.point.accuracy),captured_at:d.point.capturedAt}:null};return {activityType:'visit',resultCode:resultCode(d),summary,isOwnerContact:d.conversation==='owner',activityAt:d.at,applyRule:false,completeQueue:false,metadata}}
+          async function allProspects(api){const out=[];for(let offset=0;offset<10000;offset+=500){const res=await api(`/api/prospects?limit=500&offset=${offset}&order=priority`);if(!Array.isArray(res.prospects))throw Error('登録済み店舗を確認できません。');out.push(...res.prospects);if(res.prospects.length<500)return out;}throw Error('店舗件数が上限を超えたため、重複確認を安全に完了できません。')}
+          async function saveVisit(api,d,guard){
+           guard();let prospectId=d.prospectId||'';
+           if(!prospectId){const rows=await allProspects(api);guard();const matches=exactMatches(rows,d);if(matches.length)throw Object.assign(Error('登録済みの可能性があります。店舗を確認してください。'),{matches});const same=rows.filter(p=>norm(p.business_name)===norm(d.name));if(same.length&&!d.confirmNew)throw Object.assign(Error('同名店舗があります。登録済み店舗または別店舗を選択してください。'),{matches:same});
+           const body={businessName:d.name,sourceType:'manual',sourceKey:d.sourceKey};if(d.address)body.address=d.address;if(d.placeId)body.placeId=d.placeId;if(d.mapsUrl)body.googleMapsUrl=d.mapsUrl;if(validPoint(d.point)&&Number(d.point.accuracy)<=100){body.latitude=d.point.lat;body.longitude=d.point.lng;}
+           guard();const created=await api('/api/prospects',{method:'POST',body});prospectId=created.prospect?.id;if(!prospectId)throw Error('店舗登録結果を確認できません。');d.prospectId=prospectId;
+           }
+           guard();const existing=await api(`/api/activities?prospectId=${encodeURIComponent(prospectId)}&limit=100`);if(!Array.isArray(existing.activities))throw Error('既存の営業履歴を確認できません。');const prior=existing.activities.find(a=>a.metadata?.visit_id===d.id);if(prior)return {activity:prior,prospectId,recovered:true};
+           guard();const res=await api(`/api/prospects/${encodeURIComponent(prospectId)}/record-activity`,{method:'POST',body:payload(d)});if(!res.activity?.id)throw Error('保存結果を確認できません。履歴を確認してください。');return {activity:res.activity,prospectId};
+          }
+          const RADII=[50,100,300,500];
+          function nearbyRequest(point,radius,keyword=''){if(!validPoint(point)||!RADII.includes(radius))throw Error('現在地・検索範囲を確認してください。');return {query:String(keyword).trim()||'店舗',center:{latitude:point.lat,longitude:point.lng},radiusM:Math.max(100,radius),pagesPerKeyword:1,maxResults:20};}
+          function nearbyCandidates(rows,point,radius){if(!Array.isArray(rows)||!validPoint(point)||!RADII.includes(radius))return [];const seen=new Set();return rows.map(x=>({x,m:distance(point,{lat:x.latitude,lng:x.longitude})})).filter(({x,m})=>{if(!x.place_id||x.result_status==='excluded'||!Number.isFinite(m)||m>radius||seen.has(x.place_id))return false;seen.add(x.place_id);return true}).sort((a,b)=>a.m-b.m);}
+          function visitIndex(rows){const map=new Map();for(const a of rows||[]){if(!a.prospect_id||!(a.activity_type==='visit'||a.result_code==='material_delivered'||a.metadata?.quick_visit===true))continue;const time=Date.parse(a.activity_at);if(!Number.isFinite(time))continue;const v=map.get(a.prospect_id)||{last:0,flyer:false};v.last=Math.max(v.last,time);v.flyer=v.flyer||a.result_code==='material_delivered'||a.metadata?.flyer_delivered===true;map.set(a.prospect_id,v)}return map;}
+          function exactCandidateId(x){return x.prospect_id||(x.duplicate_type==='place_id'?x.duplicate_prospect_id:'')||'';}
+          function visitLabel(x,index,complete){const id=exactCandidateId(x),v=id&&index.get(id);if(v)return {text:v.flyer?'チラシ配布済み':'訪問済み',last:v.last,visited:true};if(id)return {text:complete?'登録済・訪問記録なし':'登録済・訪問履歴未確認',visited:false};if(x.duplicate_prospect_id)return {text:'登録済候補・店舗確認が必要',visited:false};return {text:'未登録候補',visited:false};}
+          async function recentVisitIndex(api,guard){let rows=[];for(let offset=0;offset<1000;offset+=500){guard();const d=await api(`/api/activities?limit=500&offset=${offset}`);if(!Array.isArray(d.activities))throw Error('訪問履歴を取得できません。');rows.push(...d.activities);if(d.activities.length<500)return {index:visitIndex(rows),complete:true};}return {index:visitIndex(rows),complete:false};}
+          function mount({api,getSession,multiStaffEnabled,afterSave,toast}){
+           const host=document.querySelector('#nextHero'),app=document.querySelector('#mainApp');if(!host||!app||document.getElementById('qv68Entry'))return;
+           const el=(tag,text,cls)=>{const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(cls)n.className=cls;return n};
+           const style=el('style');style.textContent=`#qv68Entry{margin:10px 0 14px;padding:13px;border:1px solid #c9e8db;border-radius:17px;background:#eaf8f2;display:grid;gap:8px}#qv68Entry .btn{white-space:normal}#qv68Entry p{margin:0;font-size:12px;color:#466b5e}#qv68Dialog{box-sizing:border-box;position:fixed;inset:auto 0 0;margin:0 auto;width:min(100%,540px);max-width:100%;max-height:94dvh;border:0;border-radius:20px 20px 0 0;padding:18px 16px calc(18px + env(safe-area-inset-bottom,0px));color:#142238;background:#fff;overflow:auto;box-shadow:0 0 40px #10253e40}#qv68Dialog::backdrop{background:#10253e99}#qv68Dialog h2{font-size:21px;margin:0 0 8px}#qv68Dialog p{font-size:13px;line-height:1.6;margin:7px 0}#qv68Dialog label{font-size:13px;font-weight:700;display:block;margin:11px 0 4px}#qv68Dialog input:not([type=checkbox]),#qv68Dialog select,#qv68Dialog textarea{box-sizing:border-box;width:100%;border:1px solid #cbd8e2;border-radius:10px;padding:11px;font-size:16px;color:#142238;background:white}#qv68Dialog input[type=checkbox]{width:21px;height:21px;accent-color:#108663;vertical-align:middle;margin-right:8px}#qv68Dialog .qv-row{display:flex;gap:8px;flex-wrap:wrap;margin:9px 0}#qv68Dialog .qv-row .btn{flex:1;white-space:normal}#qv68Dialog .qv-card{border:1px solid #dae4e9;border-radius:12px;padding:12px;margin:8px 0;display:grid;gap:6px}#qv68Dialog .qv-card p{margin:0}#qv68Dialog .qv-small{font-size:11px;color:#536b7e}#qv68Dialog .qv-status{white-space:pre-wrap;overflow-wrap:anywhere;background:#f1f6f8;padding:10px;border-radius:10px;margin:8px 0;font-size:13px}#qv68Dialog .qv-error{color:#a4313b;background:#fff0f0}#qv68Dialog .qv-footer{position:sticky;bottom:0;background:white;padding:10px 0 0}#qv68Dialog .qv-footer .btn{width:100%;white-space:normal}`;document.head.append(style);
+           const entry=el('div');entry.id='qv68Entry';const open=el('button','今訪問した店舗を登録','btn btn-primary btn-block');open.type='button';const history=el('button','訪問履歴・Googleマップ','btn btn-outline btn-block');history.type='button';const map=el('button','営業活動マップ・配布実績','btn btn-outline btn-block');map.type='button';entry.append(open,el('p','業種選択不要・チラシ配布と会話をその場で記録'),history,map);host.before(entry);
+           const dialog=el('dialog');dialog.id='qv68Dialog';app.append(dialog);let busy=false,scope='',draft=null,selected=null,position=null,attempted=false,draftLock=null;
+           const sessionScope=()=>{const s=getSession();return s?.facilityId&&s.role==='owner'&&!s.isDemo&&s.environment!=='demo'&&!multiStaffEnabled()?`${s.facilityId}:${s.role}`:''};
+           function guard(){if(!scope||scope!==sessionScope()||app.classList.contains('hidden'))throw Error('管理者の単独営業モードでログインしてください。');}
+           function close(){if(busy)return;if(attempted&&draft&&!confirm('保存結果が未確定です。閉じる前に営業履歴を確認してください。閉じますか？'))return;dialog.close();dialog.replaceChildren();draft=null;selected=null;position=null;attempted=false;scope='';draftLock=null;}
+           dialog.addEventListener('cancel',e=>{e.preventDefault();close()});
+           new MutationObserver(()=>{if(app.classList.contains('hidden')&&dialog.open){dialog.close();dialog.replaceChildren();scope='';draft=null;selected=null;position=null;attempted=false;}}).observe(app,{attributes:true,attributeFilter:['class']});
+           function btn(text,fn,cls='btn btn-outline'){const b=el('button',text,cls);b.type='button';b.addEventListener('click',fn);return b}
+           function status(node,msg,error=false){node.textContent=msg;node.classList.toggle('qv-error',error)}
+           async function run(fn,node){if(busy)return;busy=true;const buttons=[...dialog.querySelectorAll('button,input,select,textarea')];const disabled=buttons.map(b=>b.disabled);buttons.forEach(b=>b.disabled=true);dialog.setAttribute('aria-busy','true');try{guard();await fn();}catch(e){if(dialog.open)status(node,e.message||'処理できませんでした。',true)}finally{buttons.forEach((b,i)=>b.disabled=disabled[i]);dialog.removeAttribute('aria-busy');busy=false;if(dialog.open&&attempted&&draftLock)draftLock();}}
+           function freshLocation(){return new Promise((resolve,reject)=>{if(!navigator.geolocation)return reject(Error('位置情報を利用できません。'));navigator.geolocation.getCurrentPosition(p=>resolve({lat:p.coords.latitude,lng:p.coords.longitude,accuracy:p.coords.accuracy,capturedAt:new Date(p.timestamp).toISOString()}),()=>reject(Error('現在地を取得できません。位置情報の許可を確認するか、店舗名で登録してください。')),{enableHighAccuracy:true,maximumAge:0,timeout:12000})})}
+           function header(title){dialog.replaceChildren();dialog.append(el('h2',title),btn('閉じる',close));}
+           function begin(){if(busy)return false;scope=sessionScope();if(!scope){toast('単独営業モードの管理者で利用できます。','error');return false}if(!dialog.open)dialog.showModal();return true}
+           function field(form,label,tag,id,type){const l=el('label',label);l.htmlFor=id;const f=el(tag);f.id=id;if(type)f.type=type;form.append(l,f);return f;}
+           function visit(){if(!begin())return;header('今訪問した店舗を登録');draft=null;selected=null;position=null;attempted=false;dialog.append(el('p','看板・名刺で確認した店舗名を登録します。GPSはボタンを押した時だけ取得します。'));
+           const form=el('form');const info=el('div','現在地未取得','qv-status');const locRow=el('div',undefined,'qv-row');locRow.append(btn('現在地を取得',()=>run(async()=>{position=await freshLocation();guard();status(info,`現在地取得：精度 約${Math.round(position.accuracy)}m${position.accuracy>100?'（精度が低いため店舗座標には使用しません）':''}`)},info)));form.append(locRow,info);
+           const name=field(form,'店舗名（現地確認・必須）','input','qv68Name','text');name.maxLength=300;name.required=false;name.placeholder='店舗名を入力';const address=field(form,'住所（任意・現地確認）','input','qv68Address','text');address.maxLength=500;
+           const url=field(form,'Googleマップ共有URL（任意）','input','qv68Url','url');url.maxLength=1500;url.placeholder='https://maps.app.goo.gl/…';
+           const radius=field(form,'現在地からの検索範囲','select','qv68Radius');for(const r of RADII){const o=el('option',`${r}m`);o.value=String(r);radius.append(o)}radius.value='100';
+           const keywordField=field(form,'店舗名・キーワード検索（任意）','input','qv68Keyword','text');keywordField.maxLength=200;keywordField.placeholder='空欄なら業種指定なし';
+           const candidate=el('div','店舗未選択（手入力で登録可能）','qv-status');const results=el('div');
+           const find=btn('現在地周辺の店舗を探す',()=>run(async()=>{
+             results.replaceChildren();selected=null;status(candidate,'現在地を取得しています…');
+             position=await freshLocation();guard();
+             if(position.accuracy>150)throw Error('位置精度が低いため検索を中止しました。店舗名の手入力をご利用ください。');
+             const r=Number(radius.value);status(info,`現在地取得：精度 約${Math.round(position.accuracy)}m${position.accuracy>r?'（検索範囲より位置誤差が大きい場合があります）':''}`);
+             const d=await api('/api/places/search',{method:'POST',body:nearbyRequest(position,r,keywordField.value)});guard();
+             if(!Array.isArray(d.results))throw Error('検索結果を取得できません。');
+             const list=nearbyCandidates(d.results,position,r);let hi={index:new Map(),complete:false};
+             if(list.some(({x})=>exactCandidateId(x))){status(candidate,'営業履歴を確認しています…');try{hi=await recentVisitIndex(api,guard)}catch{}guard();}
+             status(candidate,list.length?`半径${r}m以内 ${list.length}件／近い順（検索上限20件・全店舗ではありません）`:`半径${r}m以内の候補がありません。範囲を広げるか、店舗名で検索・手入力してください。`);
+             if(!hi.complete&&list.some(({x})=>exactCandidateId(x)))results.append(el('p','直近最大1000件から照合。未確認の履歴は未訪問とは判定しません。','qv-small'));
+             for(const {x,m} of list){const card=el('div',undefined,'qv-card'),v=visitLabel(x,hi.index,hi.complete),n=x.business_name||x.display_name||'店舗';
+               const tag=el('strong',(v.visited?'✓ ':'')+v.text);if(v.visited)tag.style.color='#087f60';
+               card.append(el('strong',n),el('p',`${x.formatted_address||x.address||''}／直線 約${Math.round(m)}m`),tag);
+               if(v.last)card.append(el('p',`前回訪問：${new Date(v.last).toLocaleDateString('ja-JP',{timeZone:'Asia/Tokyo'})}`,'qv-small'));
+               const a=el('a','Googleマップで確認','btn btn-outline');a.href=mapLink(n,x.place_id);a.target='_blank';a.rel='noopener noreferrer';
+               card.append(a,btn(exactCandidateId(x)?'この登録済み店舗を選ぶ':'この店舗を選ぶ',()=>{
+                 selected={id:exactCandidateId(x),placeId:x.place_id};status(candidate,`選択中：${n}${selected.id?'（登録済み）':'／現地で確認した店舗名を入力してください。'}`);results.replaceChildren();
+                 if(!selected.id){name.value='';address.value='';name.placeholder='看板・名刺などで確認した店舗名';name.focus();}
+               }));results.append(card);
+             }
+             results.append(el('p','Google Maps（検索結果の提供元）','qv-small'));
+           },candidate));
+           const clear=btn('選択を解除',()=>{selected=null;status(candidate,'店舗未選択（手入力で登録可能）');results.replaceChildren()});
+           const findRow=el('div',undefined,'qv-row');findRow.append(find,clear);form.append(findRow,candidate,results);
+           radius.addEventListener('change',()=>{selected=null;results.replaceChildren();status(candidate,`半径${radius.value}mに変更しました。検索ボタンを押してください。`)});
+           keywordField.addEventListener('input',()=>{selected=null;results.replaceChildren();status(candidate,'検索条件を変更しました。検索ボタンを押してください。')});
+           const flyerLabel=el('label');const flyer=el('input');flyer.type='checkbox';flyer.checked=true;flyerLabel.append(flyer,document.createTextNode('共通チラシを渡した'));form.append(flyerLabel);
+           const conv=field(form,'会話の相手','select','qv68Conversation');for(const [v,t] of [['none','会話なし・チラシのみ'],['staff','スタッフと話した'],['owner','オーナーと話した'],['absent','不在']]){const o=el('option',t);o.value=v;conv.append(o)}
+           const memo=field(form,'メモ（任意）','textarea','qv68Memo');memo.maxLength=700;memo.rows=2;const saveStatus=el('div','保存するまで営業履歴は登録されません。','qv-status');const duplicate=el('div');const foot=el('div',undefined,'qv-footer');const save=el('button','訪問記録を保存','btn btn-primary');save.type='submit';foot.append(save);form.append(saveStatus,duplicate,foot);dialog.append(form);
+           function lockDraft(){for(const n of [name,address,url,flyer,conv,memo,radius,keywordField,find,clear,...locRow.querySelectorAll('button')])n.disabled=true;results.replaceChildren();}
+           draftLock=lockDraft;
+           function build(){const parsed=parseMaps(url.value);if(selected?.placeId&&parsed.placeId&&parsed.placeId!==selected.placeId)throw Error('選択した店舗と共有URLが一致しません。');if(!name.value.trim()&&!selected?.id)throw Error('現地で確認した店舗名を入力してください。');if(!flyer.checked&&conv.value==='none'&&!memo.value.trim())throw Error('チラシ配布、会話、メモのいずれかを記録してください。');const id=crypto.randomUUID();return {id,sourceKey:'quick-visit-'+id,name:name.value.trim(),address:address.value.trim(),mapsUrl:parsed.url,placeId:selected?.placeId||parsed.placeId,prospectId:selected?.id||'',point:position&&Date.now()-Date.parse(position.capturedAt)<=300000?position:null,flyer:flyer.checked,conversation:conv.value,memo:memo.value.trim(),at:new Date().toISOString(),confirmNew:false}}
+           async function perform(){guard();if(!draft)draft=build();attempted=true;duplicate.replaceChildren();status(saveStatus,'店舗・営業履歴を確認しています…');try{const res=await saveVisit(api,draft,guard);if(!res.activity?.id)throw Error('保存結果を確認できません。');status(saveStatus,'訪問記録を保存しました。');save.disabled=true;draft=null;dialog.close();dialog.replaceChildren();scope='';toast('訪問記録を保存しました');try{await afterSave()}catch{toast('記録は保存済みです。画面を更新してください。','error')}}catch(e){if(e.matches){status(saveStatus,e.message,true);for(const p of e.matches){const c=el('div',undefined,'qv-card');c.append(el('strong',p.business_name||'登録済み店舗'),el('p',p.address||'住所未登録'),btn('この登録済み店舗へ記録',()=>{draft.prospectId=p.id;run(perform,saveStatus)}));duplicate.append(c)}if(!exactMatches(e.matches,draft).length)duplicate.append(btn('別店舗として新規登録',()=>{draft.confirmNew=true;run(perform,saveStatus)}));}else{status(saveStatus,`${e.message}\n保存結果が不明な場合は、同じ画面から再確認してください。`,true);save.textContent='保存状況を確認して再試行';}throw e}}
+           form.addEventListener('submit',e=>{e.preventDefault();run(perform,saveStatus)});
+           }
+           async function showHistory(){if(!begin())return;header('訪問履歴・Googleマップ');draftLock=null;attempted=false;draft=null;const info=el('div','履歴を読み込んでいます…','qv-status');const list=el('div');dialog.append(info,list);await run(async()=>{const [a,prospects]=await Promise.all([api('/api/activities?type=visit&limit=500'),allProspects(api)]);guard();if(!Array.isArray(a.activities))throw Error('履歴を取得できません。');const by=new Map(prospects.map(p=>[p.id,p]));const rows=a.activities.filter(x=>x.metadata?.quick_visit===true);status(info,`直近最大500件の訪問履歴から即時登録 ${rows.length}件／チラシ配布 ${rows.filter(x=>x.metadata?.flyer_delivered).length}件`);for(const a of rows){const p=by.get(a.prospect_id),m=a.metadata,c=el('div',undefined,'qv-card'),title=p?.business_name||'営業先';c.append(el('strong',title),el('p',new Date(a.activity_at).toLocaleString('ja-JP',{timeZone:'Asia/Tokyo'})),el('p',a.summary||''));let href=mapLink(title,p?.place_id,m.visit_position);if(!validPoint(m.visit_position)&&p?.google_maps_url){try{href=parseMaps(p.google_maps_url).url||href}catch{}}if(validPoint(m.visit_position)&&Number(m.visit_position.accuracy)>100)c.append(el('p','GPS精度が低いため概略位置です。','qv-small'));if(href){const link=el('a','Googleマップで訪問場所を確認','btn btn-outline');link.href=href;link.target='_blank';link.rel='noopener noreferrer';c.append(link)}list.append(c)}if(!rows.length)list.append(el('p','即時登録した訪問記録はまだありません。'));},info)}
+           function showActivityMap(){if(!begin())return;header('営業活動マップ・配布実績');draftLock=null;attempted=false;draft=null;if(!root.DPROSalesActivityMap?.render){dialog.append(el('p','地図モジュールを読み込めません。画面を更新してください。'));return;}root.DPROSalesActivityMap.render({dialog,api,guard,allProspects,run});}
+           open.onclick=visit;history.onclick=showHistory;map.onclick=showActivityMap;
+          }
+          const core={norm,validPoint,distance,mapLink,parseMaps,exactMatches,resultCode,payload,allProspects,saveVisit,nearbyRequest,nearbyCandidates,visitIndex,exactCandidateId,visitLabel,recentVisitIndex,mount};if(typeof module==='object'&&module.exports)module.exports=core;else root.DPROSalesQuickVisit=Object.freeze({mount});
+          })(globalThis);
+          DPRO_QUICK
+          cat > sales68-activity-map.js <<'DPRO_MAP'
+          /* DPRO SALES V68 R3: first-party visit GPS map and activity totals; no mutation API. */
+          (function(root){
+          'use strict';
+          const PERIODS=['today','week','month','all'];
+          const COLORS={refused:'#b91c1c',revisit:'#b45309',owner:'#1d4ed8',flyer:'#15803d',other:'#64748b'};
+          const LABELS={refused:'営業お断り',revisit:'再訪予定',owner:'オーナーと会話',flyer:'チラシ配布済み',other:'その他の訪問'};
+          const num=v=>v!==null&&v!==undefined&&v!==''&&Number.isFinite(Number(v));
+          const dateKey=v=>{const t=typeof v==='number'?v:Date.parse(v);return Number.isFinite(t)?new Date(t+9*3600000).toISOString().slice(0,10):''};
+          function bounds(period,now=Date.now()){if(!PERIODS.includes(period))throw Error('期間を確認してください。');const day=dateKey(now);if(!day)throw Error('日時を確認してください。');const d=new Date(day+'T00:00:00Z');if(period==='week')d.setUTCDate(d.getUTCDate()-(d.getUTCDay()+6)%7);if(period==='month')d.setUTCDate(1);return {from:period==='all'?'':d.toISOString().slice(0,10),to:day};}
+          function isVisit(a){return a?.activity_type==='visit'||a?.metadata?.quick_visit===true||(a?.activity_type==='material'&&a?.result_code==='material_delivered');}
+          function isFlyer(a){return typeof a?.metadata?.flyer_delivered==='boolean'?a.metadata.flyer_delivered:a?.result_code==='material_delivered';}
+          function isOwner(a){return a?.metadata?.conversation==='owner'||a?.is_owner_contact===true||a?.result_code==='owner_contacted';}
+          function gps(a){const p=a?.metadata?.visit_position;if(a?.metadata?.quick_visit!==true||!p||!num(p.lat)||!num(p.lng)||!num(p.accuracy)||Number(p.accuracy)<0||Number(p.accuracy)>100||Math.abs(Number(p.lat))>85||Math.abs(Number(p.lng))>180||!Number.isFinite(Date.parse(p.captured_at)))return null;return {lat:Number(p.lat),lng:Number(p.lng),accuracy:Number(p.accuracy),capturedAt:p.captured_at};}
+          function uniqueRows(rows){const seen=new Set();return (rows||[]).filter(a=>{if(!a?.id||seen.has(a.id))return false;seen.add(a.id);return true});}
+          function aggregate(activities,prospects,actions,period,now=Date.now()){
+           const {from,to}=bounds(period,now),byId=new Map((prospects||[]).filter(p=>p?.id).map(p=>[p.id,p]));
+           const all=uniqueRows(activities).filter(a=>a.prospect_id&&Number.isFinite(Date.parse(a.activity_at))&&Date.parse(a.activity_at)<=now).sort((a,b)=>Date.parse(b.activity_at)-Date.parse(a.activity_at));
+           const latest=new Map();for(const a of all)if(!latest.has(a.prospect_id))latest.set(a.prospect_id,a);
+           const pending=new Map();for(const a of actions||[]){if(!a?.prospect_id||a.action_type!=='visit'||!['pending','snoozed'].includes(a.status)||!/^\d{4}-\d{2}-\d{2}$/.test(String(a.due_date||'')))continue;const old=pending.get(a.prospect_id);if(!old||a.due_date<old.due_date)pending.set(a.prospect_id,a);}
+           const rows=all.filter(a=>{const day=dateKey(a.activity_at);return isVisit(a)&&day<=to&&(!from||day>=from)}),group=new Map();
+           for(const a of rows){let g=group.get(a.prospect_id);if(!g){g={id:a.prospect_id,prospect:byId.get(a.prospect_id)||{},last:a,visits:0,flyers:0,owners:0,point:null,pointAt:null};group.set(a.prospect_id,g)}g.visits++;if(isFlyer(a))g.flyers++;if(isOwner(a))g.owners++;if(!g.point){const p=gps(a);if(p){g.point=p;g.pointAt=a.activity_at;}}}
+           const stores=[...group.values()].map(g=>{const last=latest.get(g.id),next=pending.get(g.id);g.next=next||null;g.status=last?.result_code==='not_interested'?'refused':next?'revisit':g.owners?'owner':g.flyers?'flyer':'other';return g;});
+           return {stores,visits:rows.length,flyers:rows.filter(isFlyer).length,owners:rows.filter(isOwner).length,mapped:stores.filter(s=>s.point).length};
+          }
+          async function pages(api,guard,path,key,limit=500,maxPages=10){const out=[];for(let i=0;i<maxPages;i++){guard();const d=await api(`${path}${path.includes('?')?'&':'?'}limit=${limit}&offset=${i*limit}`);guard();const rows=d?.[key];if(!Array.isArray(rows))throw Error('営業データを取得できません。');out.push(...rows);if(rows.length<limit)return {rows:out,complete:true};}return {rows:out,complete:false};}
+          const clamp=(n,a,b)=>Math.max(a,Math.min(b,n));
+          function project(p,z){const size=256*2**z,lat=clamp(p.lat,-85,85)*Math.PI/180;return {x:(p.lng+180)/360*size,y:(1-Math.log(Math.tan(lat)+1/Math.cos(lat))/Math.PI)/2*size};}
+          function unproject(p,z){const size=256*2**z;return {lng:p.x/size*360-180,lat:Math.atan(Math.sinh(Math.PI*(1-2*p.y/size)))*180/Math.PI};}
+          function fit(points,w,h){if(!points.length)return null;if(points.length===1)return {center:points[0],z:17};for(let z=18;z>=3;z--){const a=points.map(p=>project(p,z)),xs=a.map(p=>p.x),ys=a.map(p=>p.y),loX=Math.min(...xs),hiX=Math.max(...xs),loY=Math.min(...ys),hiY=Math.max(...ys);if(z===3||((hiX-loX)<=w-50&&(hiY-loY)<=h-50))return {center:unproject({x:(loX+hiX)/2,y:(loY+hiY)/2},z),z};}return null;}
+          function mapUrl(g){const p=g.prospect||{};if(p.place_id){const q=p.business_name||p.address||'訪問先';return 'https://www.google.com/maps/search/?api=1&query='+encodeURIComponent(q)+'&query_place_id='+encodeURIComponent(p.place_id)}if(g.point)return 'https://www.google.com/maps/search/?api=1&query='+encodeURIComponent(`${g.point.lat},${g.point.lng}`);if(p.business_name)return 'https://www.google.com/maps/search/?api=1&query='+encodeURIComponent([p.business_name,p.address].filter(Boolean).join(' '));return '';}
+          function render({dialog,api,guard,allProspects,run}){
+           const el=(tag,text,cls)=>{const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(cls)n.className=cls;return n;};
+           const button=(text,fn)=>{const b=el('button',text,'btn btn-outline');b.type='button';b.onclick=fn;return b;};
+           const info=el('div','営業履歴を読み込んでいます…','qv-status'),content=el('div');dialog.append(info,content);
+           const style=el('style');style.textContent=`#qv68Dialog .r3stats{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin:10px 0}#qv68Dialog .r3stat{padding:12px;border-radius:12px;background:#f1f7f4;text-align:center}#qv68Dialog .r3stat strong{font-size:24px;display:block;color:#087f60}#qv68Dialog .r3map{position:relative;overflow:hidden;height:310px;width:100%;background:#eef2f4;border:1px solid #ccd9de;border-radius:12px;isolation:isolate}#qv68Dialog .r3map img{position:absolute;width:256px;height:256px;max-width:none;pointer-events:none}#qv68Dialog .r3pin{position:absolute;z-index:2;transform:translate(-50%,-50%);width:34px;height:34px;border:2px solid white;border-radius:50%;color:#fff;font-size:12px;font-weight:800;box-shadow:0 1px 5px #0005;cursor:pointer}#qv68Dialog .r3legend{display:flex;flex-wrap:wrap;gap:5px 10px;font-size:11px;margin:8px 0}#qv68Dialog .r3legend span{display:flex;align-items:center;gap:4px}#qv68Dialog .r3dot{width:10px;height:10px;border-radius:50%;display:inline-block}#qv68Dialog .r3mapnote{font-size:11px;color:#42596b;margin:6px 0}#qv68Dialog .r3attribution{position:absolute;z-index:3;right:0;bottom:0;background:#ffffffed;padding:2px 4px;font-size:10px}#qv68Dialog .r3tools{display:grid;grid-template-columns:repeat(3,1fr);gap:5px;margin:8px 0}#qv68Dialog .r3tools .btn{padding:8px 4px;font-size:12px}#qv68Dialog .r3active{outline:2px solid #087f60;outline-offset:1px}`;dialog.append(style);
+           let source=null,period='today',filter='all',view=null,active=null,visibleIds=null;
+           function draw(){guard();if(!source)return;content.replaceChildren();const controls=el('div',undefined,'qv-row');const periodSel=el('select');periodSel.setAttribute('aria-label','集計期間');for(const [v,t] of [['today','今日'],['week','今週（月曜から）'],['month','今月'],['all','全期間']]){const o=el('option',t);o.value=v;periodSel.append(o)}periodSel.value=period;periodSel.onchange=()=>{period=periodSel.value;view=null;active=null;visibleIds=null;draw()};controls.append(periodSel);content.append(controls);
+           const data=aggregate(source.activities,source.prospects,source.actions,period);const stats=el('div',undefined,'r3stats');for(const [t,n] of [['訪問・手渡し記録',data.visits],['チラシ・資料配布記録',data.flyers],['オーナー会話記録',data.owners],['訪問店舗数',data.stores.length]]){const b=el('div',undefined,'r3stat');b.append(el('strong',String(n)),el('span',t));stats.append(b)}content.append(stats);
+           const scope=el('p',`${data.mapped} / ${data.stores.length} 店舗に地図表示可能な訪問GPSがあります。GPSなし・精度100m超は一覧のみ。Google検索由来の店舗座標は使用しません。`,'r3mapnote');content.append(scope);
+           const legend=el('div',undefined,'r3legend');for(const k of Object.keys(LABELS)){const s=el('span'),dot=el('i',undefined,'r3dot');dot.style.background=COLORS[k];s.append(dot,document.createTextNode(LABELS[k]));legend.append(s)}content.append(legend);
+           const filterSel=el('select');filterSel.setAttribute('aria-label','表示する訪問状況');for(const [v,t] of [['all','すべての訪問状況'],...Object.entries(LABELS)]){const o=el('option',t);o.value=v;filterSel.append(o)}filterSel.value=filter;filterSel.onchange=()=>{filter=filterSel.value;view=null;active=null;visibleIds=null;draw()};content.append(filterSel);
+           const stores=data.stores.filter(g=>filter==='all'||g.status===filter),points=stores.filter(g=>g.point);const map=el('div',undefined,'r3map'),mapInfo=el('p',undefined,'r3mapnote'),details=el('div'),list=el('div');content.append(map,mapInfo);
+           const tool=el('div',undefined,'r3tools');content.append(tool,details,list);
+           function safe(fn){return ()=>{try{guard();fn()}catch(e){info.textContent=e.message}}}
+           function select(g){active=g.id;visibleIds=null;showList();showDetail(g);}
+           function showDetail(g){details.replaceChildren();if(!g)return;const c=el('div',undefined,'qv-card');c.append(el('strong',g.prospect.business_name||'名称未取得の営業先'),el('p',LABELS[g.status]),el('p',`最終訪問：${new Date(g.last.activity_at).toLocaleString('ja-JP',{timeZone:'Asia/Tokyo'})}`),el('p',g.last.summary||'記録メモなし'));if(g.pointAt)c.append(el('p',`地図位置の記録：${dateKey(g.pointAt)}／精度 約${Math.round(g.point.accuracy)}m`,'r3mapnote'));if(g.next)c.append(el('p',`再訪予定：${g.next.due_date} ${g.next.description||''}`));const url=mapUrl(g);if(url){const a=el('a','Googleマップで店舗を確認','btn btn-outline');a.href=url;a.target='_blank';a.rel='noopener noreferrer';c.append(a)}details.append(c)}
+           function showList(){list.replaceChildren();const chosen=visibleIds?stores.filter(g=>visibleIds.has(g.id)):stores;const title=el('p',`${visibleIds?'選択地点':'訪問店舗一覧'}：${chosen.length}件`);list.append(title);if(visibleIds)list.append(button('全店舗一覧に戻る',safe(()=>{visibleIds=null;active=null;details.replaceChildren();showList()})));let shown=0;function more(){guard();for(const g of chosen.slice(shown,shown+50)){const c=el('div',undefined,'qv-card');const b=button(g.prospect.business_name||'名称未取得の営業先',safe(()=>{select(g);details.scrollIntoView({block:'nearest'});if(g.point){view={center:g.point,z:17};paint()}}));if(g.id===active)b.classList.add('r3active');c.append(b,el('p',`${LABELS[g.status]} ／ ${dateKey(g.last.activity_at)} ／ ${g.point?'GPSあり':'一覧のみ'}`));list.insertBefore(c,moreBtn)}shown+=50;moreBtn.hidden=shown>=chosen.length;}const moreBtn=button('続きを表示',safe(more));list.append(moreBtn);more();if(!chosen.length)list.append(el('p','この条件の訪問記録はありません。'));}
+           function paint(){guard();map.replaceChildren();mapInfo.textContent='';if(!points.length){map.append(el('p','地図に表示できる訪問GPSがありません。下の一覧をご確認ください。'));tool.hidden=true;return;}const w=map.clientWidth||320,h=map.clientHeight||310;if(!view)view=fit(points.map(g=>g.point),w,h);const z=view.z,center=project(view.center,z),x0=center.x-w/2,y0=center.y-h/2,n=2**z;let failed=false;for(let y=Math.floor(y0/256);y<=Math.floor((y0+h)/256);y++)for(let x=Math.floor(x0/256);x<=Math.floor((x0+w)/256);x++){if(y<0||y>=n)continue;const img=el('img');img.alt='';img.draggable=false;img.style.left=`${x*256-x0}px`;img.style.top=`${y*256-y0}px`;img.referrerPolicy='strict-origin-when-cross-origin';img.onerror=()=>{if(!failed&&img.isConnected){failed=true;mapInfo.textContent='背景地図を取得できません。GPSピンと一覧は利用できます。'}};img.src=`https://tile.openstreetmap.org/${z}/${((x%n)+n)%n}/${y}.png`;map.append(img)}const attr=el('a','© OpenStreetMap contributors','r3attribution');attr.href='https://www.openstreetmap.org/copyright';attr.target='_blank';attr.rel='noopener noreferrer';map.append(attr);const bins=new Map();for(const g of points){const p=project(g.point,z),x=p.x-x0,y=p.y-y0;if(x<0||x>w||y<0||y>h)continue;const key=`${Math.floor(x/32)},${Math.floor(y/32)}`;const b=bins.get(key)||{x,y,stores:[]};b.stores.push(g);bins.set(key,b)}for(const b of bins.values()){const mixed=b.stores.length>1&&new Set(b.stores.map(g=>g.status)).size>1;const g=b.stores[0],pin=el('button',b.stores.length>1?String(b.stores.length):'●','r3pin');pin.type='button';pin.setAttribute('aria-label',b.stores.length>1?`${b.stores.length}件の訪問地点`:LABELS[g.status]+'の訪問地点');pin.style.background=mixed?'#334155':COLORS[g.status];pin.style.left=`${b.x}px`;pin.style.top=`${b.y}px`;pin.onclick=safe(()=>{if(b.stores.length===1){select(g);details.scrollIntoView({block:'nearest'})}else{active=null;visibleIds=new Set(b.stores.map(g=>g.id));details.replaceChildren();showList();list.scrollIntoView({block:'nearest'})}});map.append(pin)}if(!failed)mapInfo.textContent=`表示中の訪問地点：${[...bins.values()].reduce((s,b)=>s+b.stores.length,0)}件。数字は近接する複数店舗です。`;}
+           function move(dx,dy){if(!view)return;const c=project(view.center,view.z),p=unproject({x:c.x+dx,y:c.y+dy},view.z);view.center={lat:clamp(p.lat,-85,85),lng:clamp(p.lng,-179.99,179.99)};paint()}
+           for(const [t,fn] of [['全体表示',()=>{view=null;paint()}],['拡大 ＋',()=>{if(view){view.z=clamp(view.z+1,3,19);paint()}}],['縮小 −',()=>{if(view){view.z=clamp(view.z-1,3,19);paint()}}],['← 西',()=>move(-120,0)],['↑ 北',()=>move(0,-120)],['→ 東',()=>move(120,0)],['↓ 南',()=>move(0,120)]])tool.append(button(t,safe(fn)));
+           let drag=null;map.addEventListener('pointerdown',e=>{if(e.target.closest('button,a'))return;drag={x:e.clientX,y:e.clientY};map.setPointerCapture?.(e.pointerId)});map.addEventListener('pointerup',e=>{if(!drag)return;const dx=drag.x-e.clientX,dy=drag.y-e.clientY;drag=null;if(Math.abs(dx)+Math.abs(dy)>12)safe(()=>move(dx,dy))()});map.addEventListener('pointercancel',()=>{drag=null});map.style.touchAction='pan-y';
+           showList();paint();}
+           run(async()=>{const [a,p,n]=await Promise.all([pages(api,guard,'/api/activities','activities'),allProspects(api),pages(api,guard,'/api/next-actions','nextActions',1000,3)]);guard();source={activities:a.rows,prospects:p,actions:n.rows};info.textContent=`営業記録 ${a.rows.length}件を取得。${a.complete?'取得範囲の全期間を集計します。':'最大5,000件までの集計です（古い記録は未取得）。'}${n.complete?'':' 再訪予定は最大3,000件まで取得しています。'}`;draw()},info);
+          }
+          const core={bounds,dateKey,isVisit,isFlyer,isOwner,gps,aggregate,pages,project,unproject,fit,mapUrl,render};if(typeof module==='object'&&module.exports)module.exports=core;else root.DPROSalesActivityMap=Object.freeze({render});
+          })(globalThis);
+          DPRO_MAP
+          cat > sales68-test.cjs <<'DPRO_OLD_TEST'
+          const assert=require('node:assert/strict');
+          const Q=require('./sales68-quick-visit.js');
+          let passed=0;
+          async function test(name,f){await f();passed++;console.log('PASS',name)}
+          const draft=()=>({id:'visit-1',sourceKey:'quick-visit-visit-1',name:'テスト店舗',address:'',placeId:'ChIJ-test',mapsUrl:'',prospectId:'',point:{lat:33.6,lng:130.4,accuracy:15,capturedAt:'2026-12-12T08:00:00.000Z'},flyer:true,conversation:'owner',memo:'テスト',at:'2026-12-12T08:00:00.000Z',confirmNew:false});
+          function mock({prospects=[],activities=[],fail=false}={}){const calls=[];return {calls,api:async(path,opts={})=>{calls.push([path,opts]);if(path.startsWith('/api/prospects?'))return {prospects};if(path==='/api/prospects')return {prospect:{id:'p-new'}};if(path.startsWith('/api/activities?'))return {activities};if(path.endsWith('/record-activity')){if(fail)throw Error('通信失敗');return {activity:{id:'a-new'}}}throw Error('unexpected '+path)}}}
+          (async()=>{
+           await test('GPS距離・欠損値',()=>{assert.equal(Q.distance({lat:33.6,lng:130.4},{lat:33.6,lng:130.4}),0);assert.equal(Q.distance({lat:null,lng:130},{lat:33,lng:130}),Infinity);assert.ok(Q.distance({lat:33.6,lng:130.4},{lat:33.601,lng:130.4})>100)});
+           await test('Google Maps URL検証',()=>{assert.equal(Q.parseMaps('https://www.google.com/maps/search/?api=1&query=x&query_place_id=ChIJ-test').placeId,'ChIJ-test');assert.throws(()=>Q.parseMaps('https://google.com.evil.example/maps'));assert.throws(()=>Q.parseMaps('javascript:alert(1)'));assert.equal(Q.parseMaps('https://maps.app.goo.gl/abc').url,'https://maps.app.goo.gl/abc')});
+           await test('チラシ配布と会話を独立記録・自動キュー変更なし',()=>{let p=Q.payload(draft());assert.equal(p.activityType,'visit');assert.equal(p.resultCode,'owner_contacted');assert.equal(p.metadata.flyer_delivered,true);assert.equal(p.applyRule,false);assert.equal(p.completeQueue,false);assert.equal(p.isOwnerContact,true)});
+           await test('新規店舗＋営業履歴を既存APIで保存',async()=>{const m=mock();const d=draft();const r=await Q.saveVisit(m.api,d,()=>{});assert.equal(r.prospectId,'p-new');assert.equal(r.activity.id,'a-new');const create=m.calls.find(x=>x[0]==='/api/prospects')[1].body;assert.equal(create.placeId,'ChIJ-test');assert.equal(create.businessName,'テスト店舗');assert.equal(create.productId,undefined);assert.equal(create.latitude,33.6);assert.equal(m.calls.filter(x=>x[0].endsWith('/record-activity')).length,1)});
+           await test('Place ID重複は自動新規作成しない',async()=>{const m=mock({prospects:[{id:'old',place_id:'ChIJ-test',business_name:'同じ店舗'}]});await assert.rejects(Q.saveVisit(m.api,draft(),()=>{}),e=>e.matches[0].id==='old');assert.equal(m.calls.length,1)});
+           await test('同名別店舗の判断を利用者に求める',async()=>{const d={...draft(),placeId:'',point:null};const m=mock({prospects:[{id:'old',business_name:'テスト店舗',address:'別住所'}]});await assert.rejects(Q.saveVisit(m.api,d,()=>{}),e=>e.matches[0].id==='old');assert.equal(m.calls.length,1)});
+           await test('登録済み店舗へ履歴だけ保存',async()=>{const m=mock();const d={...draft(),prospectId:'old'};await Q.saveVisit(m.api,d,()=>{});assert.equal(m.calls.length,2);assert.ok(m.calls[1][0].includes('/old/record-activity'))});
+           await test('保存済みvisit_idは再登録しない',async()=>{const m=mock({activities:[{id:'old-a',metadata:{visit_id:'visit-1'}}]});const r=await Q.saveVisit(m.api,{...draft(),prospectId:'old'},()=>{});assert.equal(r.recovered,true);assert.equal(m.calls.length,1)});
+           await test('通信失敗時に店舗ID保持・保存完了扱いしない',async()=>{const m=mock({fail:true});const d=draft();await assert.rejects(Q.saveVisit(m.api,d,()=>{}),/通信失敗/);assert.equal(d.prospectId,'p-new')});
+           await test('認証ガードでAPIを一切呼ばない',async()=>{const m=mock();await assert.rejects(Q.saveVisit(m.api,draft(),()=>{throw Error('認証不可')}));assert.equal(m.calls.length,0)});
+           await test('精度が低いGPSを店舗座標にしない',async()=>{const m=mock();const d=draft();d.point.accuracy=120;await Q.saveVisit(m.api,d,()=>{});assert.equal(m.calls.find(x=>x[0]==='/api/prospects')[1].body.latitude,undefined)});
+           await test('GoogleマップURLは訪問時GPSかPlace IDのみ使用',()=>{assert.match(Q.mapLink('店舗','ChIJ-test',null),/query_place_id=ChIJ-test/);assert.match(Q.mapLink('店舗','ChIJ-test',{lat:33.6,lng:130.4}),/33.6%2C130.4/)});
+           await test('半径4段階・50mはWorker下限100m、クライアントで絞る',()=>{for(const r of [50,100,300,500]){const b=Q.nearbyRequest({lat:33.6,lng:130.4},r);assert.equal(b.radiusM,Math.max(100,r));assert.equal(b.maxResults,20);assert.equal(b.pagesPerKeyword,1);assert.equal(b.productId,undefined);assert.equal(b.query,'店舗')}assert.throws(()=>Q.nearbyRequest({lat:33.6,lng:130.4},250));assert.equal(Q.nearbyRequest({lat:33.6,lng:130.4},100,'美容室').query,'美容室')});
+           await test('範囲外・座標欠損・除外・重複を除き距離順',()=>{const p={lat:33.6,lng:130.4}, mk=(id,lat,extra={})=>({place_id:id,latitude:lat,longitude:130.4,...extra});const rows=[mk('far',33.601),mk('b',33.6003),mk('a',33.6001),mk('a',33.6001),mk('bad',null),mk('excluded',33.6001,{result_status:'excluded'})];assert.deepEqual(Q.nearbyCandidates(rows,p,50).map(o=>o.x.place_id),['a','b']);assert.deepEqual(Q.nearbyCandidates(rows,p,300).map(o=>o.x.place_id),['a','b','far'])});
+           await test('登録済と訪問済を区別・前回日・過去のチラシ配布',()=>{const rows=[{prospect_id:'p',activity_type:'visit',activity_at:'2026-12-12T01:00:00Z'},{prospect_id:'p',activity_type:'material',result_code:'material_delivered',activity_at:'2026-12-01T01:00:00Z'},{prospect_id:'phone',activity_type:'phone',activity_at:'2026-12-12T01:00:00Z'}];const m=Q.visitIndex(rows);const p={duplicate_prospect_id:'p',duplicate_type:'place_id'};assert.equal(Q.visitLabel(p,m,true).text,'チラシ配布済み');assert.equal(Q.visitLabel(p,m,true).last,Date.parse(rows[0].activity_at));assert.equal(Q.visitLabel({prospect_id:'phone'},m,true).text,'登録済・訪問記録なし');assert.equal(Q.visitLabel({prospect_id:'x'},m,false).text,'登録済・訪問履歴未確認');assert.equal(Q.visitLabel({},m,true).text,'未登録候補');});
+           await test('電話番号等の重複候補を自動で同一店舗にしない',()=>{assert.equal(Q.exactCandidateId({duplicate_type:'phone',duplicate_prospect_id:'p'}),'');assert.equal(Q.visitLabel({duplicate_type:'phone',duplicate_prospect_id:'p'},new Map(),true).text,'登録済候補・店舗確認が必要')});
+           await test('履歴上限・取得失敗時に未訪問と誤判定しない',async()=>{let calls=0;const r=await Q.recentVisitIndex(async()=>{calls++;return {activities:Array(500).fill({})}},()=>{});assert.equal(calls,2);assert.equal(r.complete,false);const short=await Q.recentVisitIndex(async()=>({activities:[]}),()=>{});assert.equal(short.complete,true);await assert.rejects(Q.recentVisitIndex(async()=>({}),()=>{}));});
+           console.log(`${passed}/17 PASS (mock APIs; no production access)`);
+          })().catch(e=>{console.error(e);process.exit(1)});
+          DPRO_OLD_TEST
+          cat > sales68-map-test.cjs <<'DPRO_MAP_TEST'
+          const assert=require('node:assert/strict');
+          const M=require('./sales68-activity-map.js');
+          let count=0;async function t(name,fn){await fn();count++;console.log('PASS',name)}
+          const now=Date.parse('2026-12-12T12:00:00Z');
+          const act=(id,p,extra={})=>({id,prospect_id:p,activity_type:'visit',activity_at:'2026-12-12T03:00:00Z',metadata:{quick_visit:true,flyer_delivered:true,conversation:'none',visit_position:{lat:33.6,lng:130.4,accuracy:15,captured_at:'2026-12-12T03:00:00Z'}},...extra});
+          (async()=>{
+           await t('JST日付・月曜始まり・月初・全期間',()=>{assert.equal(M.dateKey('2026-12-11T15:00:00Z'),'2026-12-12');assert.deepEqual(M.bounds('today',now),{from:'2026-12-12',to:'2026-12-12'});assert.equal(M.bounds('week',now).from,'2026-12-07');assert.equal(M.bounds('month',now).from,'2026-12-01');assert.equal(M.bounds('all',now).from,'');assert.throws(()=>M.bounds('invalid',now))});
+           await t('訪問数・配布数・会話数は別集計',()=>{const a=act('a','p',{result_code:'owner_contacted'}),b=act('b','p',{metadata:{quick_visit:true,flyer_delivered:false,conversation:'staff'}}),c=act('c','q',{activity_type:'phone',metadata:{},result_code:'owner_contacted'});const d=M.aggregate([a,b,c],[],[],'today',now);assert.deepEqual([d.visits,d.flyers,d.owners,d.stores.length,d.mapped],[2,1,1,1,1]);});
+           await t('旧資料手渡し記録を集計、明示された配布なしを優先',()=>{const a=act('a','p',{activity_type:'material',result_code:'material_delivered',metadata:{}}),b=act('b','q',{result_code:'material_delivered',metadata:{quick_visit:true,flyer_delivered:false}});const d=M.aggregate([a,b],[],[],'today',now);assert.equal(d.visits,2);assert.equal(d.flyers,1);assert.equal(d.mapped,0)});
+           await t('期間外・未来・重複・無効日時を除外',()=>{const a=act('a','p'),b=act('b','q',{activity_at:'2026-12-11T12:00:00Z'}),c=act('c','r',{activity_at:'2026-11-30T14:00:00Z'}),d=act('d','s',{activity_at:'2026-12-12T14:00:00Z'}),e=act('e','t',{activity_at:'invalid'});assert.equal(M.aggregate([a,a,b,c,d,e],[],[],'today',now).visits,1);assert.equal(M.aggregate([a,b,c,d,e],[],[],'week',now).visits,2);assert.equal(M.aggregate([a,b,c,d,e],[],[],'month',now).visits,2);assert.equal(M.aggregate([a,b,c,d,e],[],[],'all',now).visits,3)});
+           await t('GPS由来のみ・精度100m超・不正座標除外',()=>{const p={id:'p',latitude:33.6,longitude:130.4};for(const metadata of [{},{quick_visit:true,visit_position:{lat:33.6,lng:130.4,accuracy:101,captured_at:'2026-12-12T03:00:00Z'}},{quick_visit:true,visit_position:{lat:null,lng:130,accuracy:20,captured_at:'2026-12-12T03:00:00Z'}}])assert.equal(M.aggregate([act('a','p',{metadata})],[p],[],'today',now).mapped,0);assert.equal(M.aggregate([act('a','p')],[p],[],'today',now).mapped,1)});
+           await t('色分けは明示拒否・未完了再訪・会話・配布の優先順位',()=>{const rows=[act('a','p',{result_code:'owner_contacted'}),act('b','q'),act('c','r'),act('d','s',{metadata:{quick_visit:true,flyer_delivered:false}}),act('e','t',{result_code:'owner_contacted'}),act('f','u')];rows.push(act('g','p',{activity_type:'phone',metadata:{},result_code:'not_interested',activity_at:'2026-12-12T04:00:00Z'}));const d=M.aggregate(rows,[],[{prospect_id:'q',action_type:'visit',status:'pending',due_date:'2026-12-15'},{prospect_id:'t',action_type:'visit',status:'completed',due_date:'2026-12-12'},{prospect_id:'u',action_type:'phone',status:'pending',due_date:'2026-12-13'}],'today',now);const s=Object.fromEntries(d.stores.map(g=>[g.id,g.status]));assert.deepEqual(s,{p:'refused',q:'revisit',r:'flyer',s:'other',t:'owner',u:'flyer'})});
+           await t('店舗の直近GPSと最新訪問日を区別',()=>{const a=act('a','p'),b=act('b','p',{activity_at:'2026-12-12T04:00:00Z',metadata:{quick_visit:true,flyer_delivered:false}});const g=M.aggregate([a,b],[],[],'today',now).stores[0];assert.equal(g.last.id,'b');assert.equal(g.pointAt,a.activity_at)});
+           await t('地図の緯度経度変換・複数地点フィット',()=>{const p={lat:33.6,lng:130.4},q=M.unproject(M.project(p,17),17);assert.ok(Math.abs(p.lat-q.lat)<1e-8);assert.ok(Math.abs(p.lng-q.lng)<1e-8);assert.equal(M.fit([p],320,300).z,17);const a=M.fit([p,{lat:33.7,lng:130.5}],320,300);assert.ok(a.z<17&&a.z>=3);assert.equal(M.fit([],320,300),null)});
+           await t('Google Mapsリンクは既存Place IDまたは訪問GPS',()=>{assert.match(M.mapUrl({prospect:{place_id:'pid',business_name:'店舗'},point:null}),/query_place_id=pid/);assert.match(M.mapUrl({prospect:{},point:{lat:33.6,lng:130.4}}),/33.6%2C130.4/);assert.equal(M.mapUrl({prospect:{google_maps_url:'javascript:alert(1)'}}),'')});
+           await t('ページ取得上限と完全性・認証失敗・GETのみ',async()=>{const calls=[];const r=await M.pages(async path=>{calls.push(path);return {activities:[{id:1},{id:2}]}},()=>{},'/api/activities','activities',2,2);assert.equal(r.complete,false);assert.deepEqual(calls,['/api/activities?limit=2&offset=0','/api/activities?limit=2&offset=2']);assert.equal((await M.pages(async()=>({activities:[]}),()=>{},'/api/activities','activities')).complete,true);let called=false;await assert.rejects(M.pages(async()=>{called=true},()=>{throw Error('auth')},'/api/activities','activities'),/auth/);assert.equal(called,false);await assert.rejects(M.pages(async()=>({}),()=>{},'/api/activities','activities'),/取得/)});
+           console.log(`${count}/10 PASS (isolated data and read-only mock API; no live access)`);
+          })().catch(e=>{console.error(e);process.exit(1)});
+          DPRO_MAP_TEST
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          p=Path('staff.html');s=p.read_bytes()
+          old=b'<script src="./sales68-quick-visit.js?v=68r2"></script>'
+          new=b'<script src="./sales68-activity-map.js?v=68r3"></script>\n<script src="./sales68-quick-visit.js?v=68r3"></script>'
+          assert s.count(old)==1, 'R2 script integration anchor missing or duplicated'
+          p.write_bytes(s.replace(old,new,1))
+          PYCODE
+      - name: Syntax and 27 isolated mock API checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --check sales68-quick-visit.js
+          node --check sales68-activity-map.js
+          node sales68-test.cjs
+          node sales68-map-test.cjs
+          rm sales68-test.cjs sales68-map-test.cjs
+          git diff --check
+          git add staff.html sales68-quick-visit.js sales68-activity-map.js
+          git diff --cached --check
+          test "$(git diff --cached --name-only | wc -l)" -eq 3
+          test "$(git diff --cached --name-only | sort | tr '\n' ' ')" = 'sales68-activity-map.js sales68-quick-visit.js staff.html '
+      - name: Publish review branch only
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git switch -c sales68-r3-activity-map-review
+          git commit -m 'SALES V68 R3 first-party GPS activity map and period totals'
+          git push origin HEAD:refs/heads/sales68-r3-activity-map-review
+          echo 'Review branch only. No main merge, Worker/SQL edits, or live API calls.'
