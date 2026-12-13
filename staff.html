@@ -5,6 +5,21 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1">
   <meta name="color-scheme" content="light">
   <meta name="theme-color" content="#0f233d">
+  <link rel="manifest" href="./sales68.webmanifest">
+  <link rel="apple-touch-icon" href="./sales68-icon-180.png">
+  <link rel="icon" type="image/png" href="./sales68-icon-192.png">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="DPRO SALES">
+  <script defer src="./sales68-pwa.js?v=68r4"></script>
+  <style>
+    [data-sales-pwa-panel]{border:1px solid #c9e8db;border-radius:14px;padding:10px;margin:12px 0;background:#edf8f2;color:#142238}
+    [data-sales-pwa-panel][hidden],#salesPwaOffline[hidden],[data-sales-pwa-guide][hidden]{display:none!important}
+    [data-sales-pwa-panel] button{width:100%;white-space:normal}
+    [data-sales-pwa-guide]{font-size:13px;line-height:1.6;margin:8px 0 0}
+    #salesPwaOffline{position:fixed;left:10px;right:10px;bottom:calc(88px + env(safe-area-inset-bottom,0px));z-index:10000;padding:10px;border-radius:10px;background:#fff4dd;color:#704600;border:1px solid #e6bf6e;font-size:13px;pointer-events:none}
+    @media(display-mode:standalone){html .topbar{height:calc(68px + env(safe-area-inset-top,0px));padding-top:env(safe-area-inset-top,0px)}html .login{padding-top:calc(30px + env(safe-area-inset-top,0px))}}
+  </style>
   <meta name="dpro-version" content="DPRO-SALES-V1.1-5-R3-STAFF-20260811">
   <meta name="referrer" content="no-referrer">
   <title>DPRO SALES｜スマホ営業</title>
@@ -190,6 +205,7 @@
       </div>
       <button id="loginSubmit" class="btn btn-primary btn-block" type="submit">管理コードでログイン</button>
       <div id="loginNote" class="login-note">現在は1人運用です。施設コード <b>dpro_sales</b>、管理コード <b>0206</b> を使用します。</div>
+    <div data-sales-pwa-panel hidden><button type="button" class="btn btn-outline" aria-expanded="false" aria-controls="salesPwaLoginGuide">アプリとして使う・追加方法</button><p id="salesPwaLoginGuide" data-sales-pwa-guide hidden></p></div>
     </form>
   </section>
 
@@ -201,6 +217,7 @@
     <main class="content">
       <section id="viewHome" class="view active">
         <div class="page-head"><div><h2>今日の営業</h2><p id="todayLabel"></p></div><button id="findLocationHome" class="btn btn-outline btn-small">◎ 現在地</button></div>
+        <div data-sales-pwa-panel hidden><button type="button" class="btn btn-outline" aria-expanded="false" aria-controls="salesPwaHomeGuide">アプリとして使う・追加方法</button><p id="salesPwaHomeGuide" data-sales-pwa-guide hidden></p></div>
         <div id="nextHero"></div>
         <div class="metric-grid"><div class="metric red"><span>期限超過</span><b id="metricOverdue">0</b></div><div class="metric green"><span>今日の予定</span><b id="metricToday">0</b></div><div class="metric blue"><span>営業キュー</span><b id="metricQueue">0</b></div></div>
         <div class="section-title"><h3>クイック操作</h3></div>
@@ -2111,5 +2128,6 @@
 })();
 
 </script>
+<div id="salesPwaOffline" role="status" hidden>インターネット接続がありません。通信を再開してから検索・保存してください。</div>
 </body>
 </html>
