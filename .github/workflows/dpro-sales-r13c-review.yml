@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   qa:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 18
     steps:
     - uses: actions/checkout@v4
@@ -377,7 +377,7 @@ jobs:
         retention-days: 14
   prepare-review:
     needs: qa
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: write
