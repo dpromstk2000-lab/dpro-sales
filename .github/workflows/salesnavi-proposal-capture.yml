@@ -1,0 +1,179 @@
+name: SALESNAVI Proposal Capture (isolated review only)
+'on':
+  push:
+    branches: [proposal-capture-20261217]
+    paths: ['.github/workflows/salesnavi-proposal-capture.yml']
+permissions:
+  contents: read
+concurrency:
+  group: salesnavi-proposal-capture-20261217
+  cancel-in-progress: false
+jobs:
+  capture:
+    if: github.ref == 'refs/heads/proposal-capture-20261217'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify pinned base and exact scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE=410e08b6577681fea546002b184d1f0ba59f6010
+          test "$GITHUB_REF" = refs/heads/proposal-capture-20261217
+          git merge-base --is-ancestor "$BASE" HEAD
+          test "$(git diff --name-only "$BASE" HEAD)" = '.github/workflows/salesnavi-proposal-capture.yml'
+          mkdir -p "$RUNNER_TEMP/sales-capture" "$RUNNER_TEMP/sales-fixture"
+          python - <<'PY'
+          import os, subprocess, pathlib, json, hashlib
+          paths = {
+              'demo-guide.html':'356a8eaabc44e3b9b9340473ba4e9cc552eabb42',
+              'sales-r13c-data.js':'453ce9db0501dc4c8bb8c6b715dffc086966658c',
+              'sales-r13c-demo.js':'50095a42d9b94e4f170dc1e675a95895c09c4261',
+              'sales-r13c-demo.css':'a76297605a30a349bec667331e73cf15a75d577e',
+              'sales-r13c-support.js':'21b8d03aa7778d2d7c7d48512b2081d4004de918',
+              'sales-r13c-support.css':'ef51fa910275b372e10328e1a4b1453280182ac6',
+              'sales-operation-guide.html':'b2bd5c407b2073a041e929cc89b2e0b3537a44d1',
+              'sales-support-print.html':'08dd99fd6dfce82c0667f9d84c019a33a17357cd',
+              'sales-r13c-doc.js':'e451838b0d3e2884e8d81e980536d24f85d1a21d',
+              'sales-r13c-doc.css':'da6f8740f35e81746836be2671c377be224bc33d',
+          }
+          dest=pathlib.Path(os.environ['RUNNER_TEMP'])/'sales-fixture'
+          out=pathlib.Path(os.environ['RUNNER_TEMP'])/'sales-capture'
+          manifest={}
+          for name, sha in paths.items():
+              actual=subprocess.check_output(['git','hash-object',name],text=True).strip()
+              assert actual==sha,(name,actual,sha)
+              b=pathlib.Path(name).read_bytes()
+              (dest/name).write_bytes(b)
+              manifest[name]={'git_blob_sha':actual,'sha256':hashlib.sha256(b).hexdigest()}
+          html=(dest/'demo-guide.html').read_text()
+          assert "connect-src 'none'" in html and "form-action 'none'" in html and "worker-src 'none'" in html
+          assert 'data-sales-isolated-demo="1"' in html
+          (out/'source_manifest.json').write_text(json.dumps({'baseline':'410e08b6577681fea546002b184d1f0ba59f6010','capture_commit':os.environ['GITHUB_SHA'],'scope':'unmodified isolated learning DEMO only; no real API/authentication','files':manifest},ensure_ascii=False,indent=2))
+          PY
+          for f in "$RUNNER_TEMP"/sales-fixture/*.js; do node --check "$f"; done
+      - name: Install browser test dependencies (not app dependencies)
+        run: |
+          python -m pip install --disable-pip-version-check playwright==1.51.0
+          python -m playwright install --with-deps chromium
+      - name: Capture and test isolated learning demo
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/sales_capture.py" <<'PY'
+          import os, json, pathlib, mimetypes, traceback
+          from urllib.parse import urlsplit
+          from playwright.sync_api import sync_playwright, expect
+          root=pathlib.Path(os.environ['RUNNER_TEMP'])/'sales-fixture'
+          out=pathlib.Path(os.environ['RUNNER_TEMP'])/'sales-capture'
+          origin='http://127.0.0.1:8765'
+          allowed={p.name:p for p in root.iterdir() if p.is_file()}
+          requests=[]; errors=[]; checks=[]; captures=[]; failures=[]
+          def check(name, fn):
+              try:
+                  fn(); checks.append({'name':name,'status':'PASS'})
+              except Exception as e:
+                  checks.append({'name':name,'status':'FAIL','error':str(e)[:1500]}); failures.append(name)
+          def require(value, msg):
+              assert value,msg
+          def handle(route):
+              req=route.request; u=urlsplit(req.url); name=u.path.removeprefix('/')
+              ok=(u.scheme=='http' and u.netloc=='127.0.0.1:8765' and req.method=='GET' and name in allowed)
+              requests.append({'method':req.method,'url':req.url,'disposition':'fulfilled-local-bytes' if ok else 'blocked'})
+              if ok:
+                  ct=mimetypes.guess_type(name)[0] or 'application/octet-stream'
+                  route.fulfill(status=200,body=allowed[name].read_bytes(),content_type=ct+'; charset=utf-8')
+              else:
+                  route.abort('blockedbyclient')
+          def menu(page, id):
+              idx=page.evaluate('(id)=>window.SALES_R13C_DATA[document.body.dataset.role].items.findIndex(x=>x.id===id)',id)
+              require(idx>=0,'menu missing: '+id)
+              page.locator(f'#demo-nav button[data-index="{idx}"]').click()
+          def shot(page,name,kind):
+              page.evaluate('document.fonts.ready')
+              page.screenshot(path=str(out/(name+'.png')),full_page=True,animations='disabled')
+              captures.append({'file':name+'.png','kind':kind,'role':page.locator('body').get_attribute('data-role'),'title':page.locator('#view-title').inner_text() if page.locator('#view-title').count() else page.title(),'viewport':page.viewport_size})
+          def login(page,role):
+              page.goto(origin+'/demo-guide.html?role='+role)
+              page.locator('#demo-code').fill('1234');page.locator('#demo-enter').click()
+              expect(page.locator('#demo-app')).to_be_visible()
+              expect(page.locator('body')).to_have_attribute('data-role',role)
+          def width_ok(page):
+              require(page.evaluate('document.documentElement.scrollWidth <= innerWidth+1'),'horizontal page overflow')
+          def body_contains(page,s):
+              expect(page.locator('body')).to_contain_text(s)
+          try:
+              with sync_playwright() as pw:
+                  browser=pw.chromium.launch(args=['--disable-background-networking','--disable-sync','--no-proxy-server'])
+                  context=browser.new_context(viewport={'width':1440,'height':1000},locale='ja-JP',timezone_id='Asia/Tokyo',service_workers='block',accept_downloads=False)
+                  context.route('**/*',handle)
+                  context.route_web_socket('**/*',lambda ws: (requests.append({'url':ws.url,'method':'WEBSOCKET','disposition':'blocked'}),ws.close()))
+                  context.on('page',lambda p:p.on('pageerror',lambda e:errors.append(str(e))))
+                  page=context.new_page()
+                  page.goto(origin+'/demo-guide.html?role=staff')
+                  page.locator('#demo-code').fill('0000');page.locator('#demo-enter').click()
+                  check('invalid DEMO code rejected',lambda:expect(page.locator('#demo-error')).to_contain_text('DEMO専用コード'))
+                  roles={'owner':(1440,1000,19),'ipad':(1024,768,8),'staff':(390,844,9),'team':(1440,1000,3)}
+                  for role,(w,h,n) in roles.items():
+                      page.set_viewport_size({'width':w,'height':h});login(page,role)
+                      check(role+' menu count',lambda n=n:expect(page.locator('#demo-nav button')).to_have_count(n))
+                      items=page.evaluate('(role)=>window.SALES_R13C_DATA[role].items.map(x=>({id:x.id,title:x.title}))',role)
+                      for item in items:
+                          menu(page,item['id'])
+                          check(role+'/'+item['id']+' title',lambda item=item:expect(page.locator('#view-title')).to_have_text(item['title']))
+                          check(role+'/'+item['id']+' width',lambda:width_ok(page))
+                          kind='interactive fictional workflow' if ((role=='staff' and item['id'] in ['home','mobile-search','route','follow','history','quick-visit','review']) or (role in ['owner','ipad'] and item['id'] in ['dashboard','analytics','reports','activities'])) else 'learning screen / generic operation example; not production UI'
+                          shot(page,role+'-'+item['id'],kind)
+                      check(role+' support entry count',lambda:expect(page.locator('#sales-r13c-entry')).to_have_count(1))
+                  page.set_viewport_size({'width':390,'height':844});login(page,'staff')
+                  menu(page,'mobile-search');page.locator('#field-radius').select_option('300');page.locator('#field-search').click()
+                  check('nearby 300m returns 3 fictional stores',lambda:body_contains(page,'近い順 3件（架空）'))
+                  check('distance ordering',lambda:require(page.locator('.field-store strong').all_text_contents()==['サンプル焼肉店 A','サンプル美容室 B','サンプル整備工場 C'],'distance order'))
+                  shot(page,'staff-nearby-results','interactive fictional workflow')
+                  page.locator('#add-c').click();check('added to today',lambda:expect(page.locator('#sample-result')).to_contain_text('今日の営業に追加'))
+                  page.locator('#visit-c').click();page.locator('#field-conversation').select_option('owner');page.locator('#field-memo').fill('架空の提案資料をお渡し');page.locator('#field-next').fill('2026-12-25')
+                  shot(page,'staff-visit-entry-filled','interactive fictional workflow')
+                  page.locator('#field-save').click();check('simulated visit saved',lambda:expect(page.locator('#sample-result')).to_contain_text('訪問記録を保存しました'))
+                  shot(page,'staff-visit-saved-map','interactive fictional workflow')
+                  page.locator('#field-save').click();check('duplicate visit prevented',lambda:expect(page.locator('#sample-result')).to_contain_text('同じ模擬記録は保存済み'))
+                  menu(page,'follow');check('revisit reflected',lambda:body_contains(page,'サンプル整備工場 C'));shot(page,'staff-revisit-after-save','interactive fictional workflow')
+                  menu(page,'history');page.locator('#field-map-filter').select_option('owner');check('owner-conversation map pin',lambda:expect(page.locator('#map-c')).to_be_visible());page.locator('#map-c').click();shot(page,'staff-activity-map-filtered','interactive fictional workflow')
+                  page.set_viewport_size({'width':1440,'height':1000});page.locator('#demo-roles button').filter(has_text='管理者PC').click()
+                  check('staff result reflected in owner role same session',lambda:body_contains(page,'架空の提案資料をお渡し'))
+                  shot(page,'owner-dashboard-after-staff-save','interactive fictional workflow')
+                  page.locator('#sales-r13c-entry').click();expect(page.locator('#sales-r13c-dialog')).to_be_visible()
+                  check('three support cards',lambda:expect(page.locator('[data-support-card]')).to_have_count(3));shot(page,'owner-support-three-cards','support UI evidence')
+                  with page.expect_popup() as pop:
+                      page.locator('[data-support-card="0"]').click()
+                  guide=pop.value;guide.wait_for_load_state();check('guide opens separate tab',lambda:require('sales-operation-guide.html?role=owner' in guide.url,'guide url'));guide.close()
+                  with page.expect_popup() as pop:
+                      page.locator('[data-support-card="2"]').click()
+                  manual=pop.value;manual.wait_for_load_state();check('print manual opens separate tab',lambda:require('sales-support-print.html?role=owner' in manual.url,'print url'));manual.evaluate('window.print=()=>{window.__printCalled=true}');manual.locator('#printButton').click();check('print button invokes print (intercepted)',lambda:require(manual.evaluate('window.__printCalled===true'),'print invocation'));manual.pdf(path=str(out/'owner-quick-manual-A4.pdf'),format='A4',print_background=True,prefer_css_page_size=True);manual.close()
+                  page.locator('[data-support-card="1"]').click();check('tutorial starts in same page',lambda:expect(page.locator('#tour-card')).to_be_visible());page.locator('#tour-close').click()
+                  page.set_viewport_size({'width':320,'height':740});page.locator('#demo-roles button').filter(has_text='スマホ営業').click();menu(page,'mobile-search');page.locator('#field-search').click();check('320px search width',lambda:width_ok(page));shot(page,'staff-320-nearby-results','interactive fictional workflow')
+                  page.locator('#demo-logout').click();check('logout',lambda:expect(page.locator('#demo-login')).to_be_visible());page.locator('#demo-code').fill('1234');page.locator('#demo-enter').click();menu(page,'follow');check('re-login resets fictional records',lambda:require('架空の提案資料をお渡し' not in page.locator('body').inner_text(),'state not reset'))
+                  check('zero page errors',lambda:require(not errors,str(errors)))
+                  check('zero attempted non-allowlisted requests',lambda:require(all(x['disposition']=='fulfilled-local-bytes' for x in requests),'blocked requests present'))
+                  context.close();browser.close()
+          except Exception:
+              failures.append('capture execution error');(out/'execution_error.txt').write_text(traceback.format_exc())
+          finally:
+              for name,data in [('network_audit',requests),('qa_checks',checks),('capture_manifest',captures),('page_errors',errors),('result',{'status':'FAIL' if failures else 'PASS','pass':sum(c['status']=='PASS' for c in checks),'fail':sum(c['status']=='FAIL' for c in checks),'failures':failures,'screenshots':len(captures),'scope':'isolated learning demo only; no production or published reachability QA; no formal proposal QA'})]:
+                  (out/(name+'.json')).write_text(json.dumps(data,ensure_ascii=False,indent=2))
+          if failures: raise SystemExit(1)
+          PY
+          python "$RUNNER_TEMP/sales_capture.py"
+      - name: Verify working tree unchanged
+        if: always()
+        run: git diff --exit-code && test -z "$(git status --porcelain)"
+      - name: Upload evidence only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SALESNAVI-isolated-capture-evidence
+          path: ${{ runner.temp }}/sales-capture/
+          if-no-files-found: error
+          retention-days: 7
